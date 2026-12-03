@@ -152,6 +152,14 @@ pip install -r requirements.txt
 
 Then install/enable the plugin in your host application and select providers from the admin settings UI.
 
+### Dependency locks
+
+- The host compiles each plugin's `pyproject.toml` against the root lock plus every installed plugin's `uv.lock`.
+- A stale `uv.lock` (for example one pinning `nltk 3.10.4`) aborts plugin activation.
+- The canonical repositories do not ship these locks.
+- Deployments must not reintroduce them.
+- Remove `.requirements_hash` to force a reinstall.
+
 ## Configuration
 
 Each provider is configured through its corresponding Pydantic settings class under:
