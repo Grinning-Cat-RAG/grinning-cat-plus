@@ -28,9 +28,15 @@ OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 # Catalog TTL: 15 minutes.
 _CATALOG_TTL_SECONDS = 15 * 60
 
+# Short negative-cache TTL after a failed fetch: avoid blocking every settings-schema
+# request for the full network timeout while the catalog is unreachable.
+_CATALOG_FAILURE_TTL_SECONDS = 60
+
 # In-memory cache shared across agents (single-process assumption, like the rest of
 # the in-process caches in the Cat). Keyed by nothing: the catalog is global.
 _catalog_cache: Tuple[float, Optional[List[Dict[str, Any]]]] = (0.0, None)
+# Monotonic timestamp of the last failed fetch, or 0.0 if the last fetch succeeded.
+_catalog_failed_at: float = 0.0
 # Whether the last catalog fetch succeeded (distinguishes "catalog down" from
 # "model truly absent" on the save path).
 _last_fetch_ok: bool = False
@@ -101,15 +107,17 @@ def fetch_catalog() -> List[Dict[str, Any]]:
     or parsing failure logs a warning and returns ``[]`` — callers must treat an
     empty catalog as "unknown", not as "no models".
     """
-    global _last_fetch_ok
+    global _last_fetch_ok, _catalog_failed_at
     try:
         resp = httpx.get(OPENROUTER_MODELS_URL, timeout=15.0, follow_redirects=True)
         resp.raise_for_status()
         _last_fetch_ok = True
+        _catalog_failed_at = 0.0
         return _parse_catalog(resp.json())
     except Exception as e:  # noqa: BLE001 - any failure must degrade gracefully
         log.warning(f"OPENROUTER failed to fetch model catalog: {e!r}")
         _last_fetch_ok = False
+        _catalog_failed_at = time.monotonic()
         return []
 
 
@@ -127,12 +135,19 @@ def get_catalog(force: bool = False) -> List[Dict[str, Any]]:
 
     ``force=True`` bypasses the cache (used by the save-path validation). On a
     failed fetch the previous cache is kept (or, if there was none, the next call
-    retries immediately): a transient network issue must not poison the cache for
-    the whole TTL.
+    retries after the negative-cache TTL): a transient network issue must not poison
+    the cache for the whole TTL. A failed fetch is retried only after
+    ``_CATALOG_FAILURE_TTL_SECONDS`` (negative cache), unless ``force=True``.
     """
     global _catalog_cache
     cached_at, cached = _catalog_cache
-    if force or cached is None or (time.monotonic() - cached_at) > _CATALOG_TTL_SECONDS:
+    now = time.monotonic()
+    stale = cached is None or (now - cached_at) > _CATALOG_TTL_SECONDS
+    failed_recently = (
+        _catalog_failed_at > 0.0
+        and (now - _catalog_failed_at) <= _CATALOG_FAILURE_TTL_SECONDS
+    )
+    if force or (stale and not failed_recently):
         fresh = fetch_catalog()
         if fresh or catalog_last_ok():
             _catalog_cache = (time.monotonic(), fresh)

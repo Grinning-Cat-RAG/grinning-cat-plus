@@ -1,4 +1,4 @@
-from typing import List, Type
+from typing import Any, Dict, List, Type
 from cat import hook, BillTheLizard
 from cat.db.cruds import settings as crud_settings
 from cat.services.factory.chunker import ChunkerSettings
@@ -93,28 +93,25 @@ def _build_openrouter_config() -> Type[LLMOpenRouterBaseConfig]:
 
     The generated class keeps the SAME ``__name__`` (``LLMOpenRouterConfig``) so the
     settings save path (``ServiceFactory`` matches by class name) stays stable across
-    refetches. If the catalog is unreachable, the base class (``model: str``, no enum)
-    is returned so the user is never locked out.
+    refetches. If the catalog is unreachable, the generated class still uses the same
+    name with ``model: str`` and no enum, so the factory keeps matching by class name
+    and the user is never locked out.
     """
     from pydantic import Field
 
     ids = model_ids()
-    model_field = str
+    namespace: Dict[str, Any] = {"__module__": LLMOpenRouterBaseConfig.__module__}
     if ids:
-        model_field = Field(
+        namespace["__annotations__"] = {"model": str}
+        namespace["model"] = Field(
             description=LLMOpenRouterBaseConfig.model_fields["model"].description,
             json_schema_extra={"enum": ids},
         )
-        return type(
-            "LLMOpenRouterConfig",
-            (LLMOpenRouterBaseConfig,),
-            {
-                "__annotations__": {"model": str},
-                "model": model_field,
-                "__module__": LLMOpenRouterBaseConfig.__module__,
-            },
-        )
-    return LLMOpenRouterBaseConfig
+    return type(
+        "LLMOpenRouterConfig",
+        (LLMOpenRouterBaseConfig,),
+        namespace,
+    )
 
 
 @hook(priority=1)
