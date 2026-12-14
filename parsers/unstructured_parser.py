@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import datetime as dt
 import os
 import tempfile
-from typing import Any, Iterator
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
 
 from langchain_core.document_loaders import BaseBlobParser, Blob
 from langchain_core.documents import Document
-
 
 # Formats whose magic bytes resolve to application/zip rather than the real type.
 # We force the correct content_type so unstructured picks the right partitioner.
@@ -19,6 +22,14 @@ _EXT_TO_MIME: dict[str, str] = {
     ".odt":   "application/vnd.oasis.opendocument.text",
 }
 _MIME_TO_EXT: dict[str, str] = {mime: ext for ext, mime in _EXT_TO_MIME.items()}
+_PDF_MIME = "application/pdf"
+
+
+def _last_modified(path: str) -> str | None:
+    """Same timestamp format unstructured uses, so a batch matches a whole-file run."""
+    if not os.path.isfile(path):
+        return None
+    return dt.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
 class UnstructuredParser(BaseBlobParser):
@@ -29,10 +40,25 @@ class UnstructuredParser(BaseBlobParser):
     the correct partitioner from being selected. The blob MIME type wins over the
     source extension: the source may be a URL without extension, or the name of the
     original file when the bytes were converted (e.g. ``deck.odp`` holding PPTX bytes).
+
+    PDFs are partitioned in page batches of at most ``pages_per_batch`` pages, with at
+    most ``max_in_flight`` batches in flight at once (``ThreadPoolExecutor``). Each
+    batch opens its own reader, so a huge PDF never loads every page/image at once.
+    The per-batch elements are concatenated in page order and their metadata normalized
+    (``last_modified``, ``file_directory``, language detection) so the result equals a
+    single whole-file run. Non-PDF formats still use one partition call.
     """
 
-    def __init__(self, **partition_kwargs: Any) -> None:
+    def __init__(
+        self,
+        *,
+        pages_per_batch: int = 1,
+        max_in_flight: int = 4,
+        **partition_kwargs: Any,
+    ) -> None:
         self._partition_kwargs = partition_kwargs
+        self._pages_per_batch = max(1, int(pages_per_batch))
+        self._max_in_flight = max(1, int(max_in_flight))
 
     def lazy_parse(self, blob: Blob) -> Iterator[Document]:
         try:
@@ -60,7 +86,11 @@ class UnstructuredParser(BaseBlobParser):
             # Always pass the original filename so unstructured adds correct metadata
             kwargs.setdefault("metadata_filename", blob.source or temp_path)
 
-            elements = partition(filename=temp_path, **kwargs)
+            if self._is_pdf(blob, source_suffix, forced_mime):
+                elements = self._partition_pdf(partition, temp_path, kwargs)
+            else:
+                elements = partition(filename=temp_path, **kwargs)
+
             is_presentation = forced_mime == _EXT_TO_MIME[".pptx"]
             for element in elements:
                 metadata = element.metadata.to_dict() if hasattr(element.metadata, "to_dict") else {}
@@ -72,3 +102,124 @@ class UnstructuredParser(BaseBlobParser):
         finally:
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
+
+    def _is_pdf(self, blob: Blob, source_suffix: str, forced_mime: str | None) -> bool:
+        if forced_mime == _PDF_MIME:
+            return True
+        if (blob.mimetype or "").lower() == _PDF_MIME:
+            return True
+        return source_suffix == ".pdf"
+
+    def _partition_pdf(
+        self,
+        partition: Callable[..., list[Any]],
+        temp_path: str,
+        kwargs: dict[str, Any],
+    ) -> list[Any]:
+        """Partition the PDF in bounded page batches and re-join the elements in order."""
+        from unstructured.partition.common.lang import apply_lang_metadata
+
+        page_count = self._pdf_page_count(temp_path, kwargs.get("password"))
+        if page_count is None or page_count <= self._pages_per_batch:
+            # A single batch, or an unreadable/encrypted PDF: keep the old whole-file call.
+            return partition(filename=temp_path, **kwargs)
+
+        last_modified = kwargs.get("metadata_last_modified") or _last_modified(temp_path)
+        base_page = int(kwargs.get("starting_page_number", 1))
+        directory = os.path.dirname(temp_path)
+        batches = [
+            (start, min(start + self._pages_per_batch, page_count))
+            for start in range(0, page_count, self._pages_per_batch)
+        ]
+
+        def run(batch: tuple[int, int]) -> list[Any]:
+            start, stop = batch
+            batch_kwargs = dict(kwargs)
+            if last_modified:
+                batch_kwargs["metadata_last_modified"] = last_modified
+            batch_kwargs["starting_page_number"] = base_page + start
+            return self._partition_page_range(partition, temp_path, start, stop, directory, batch_kwargs)
+
+        elements: list[Any] = []
+        with ThreadPoolExecutor(max_workers=self._max_in_flight) as pool:
+            in_flight: deque[Future[list[Any]]] = deque()
+            next_batch = 0
+
+            while next_batch < len(batches) and len(in_flight) < self._max_in_flight:
+                in_flight.append(pool.submit(run, batches[next_batch]))
+                next_batch += 1
+
+            while in_flight:
+                elements.extend(in_flight.popleft().result())
+                if next_batch < len(batches):
+                    in_flight.append(pool.submit(run, batches[next_batch]))
+                    next_batch += 1
+
+        return self._normalize_languages(elements, apply_lang_metadata, kwargs.get("languages"))
+
+    @staticmethod
+    def _partition_page_range(
+        partition: Callable[..., list[Any]],
+        source_path: str,
+        start: int,
+        stop: int,
+        directory: str,
+        kwargs: dict[str, Any],
+    ) -> list[Any]:
+        """Partition one page range from its own reader, so concurrent batches never share one."""
+        from pypdf import PdfReader, PdfWriter
+
+        password = kwargs.get("password")
+        reader = PdfReader(source_path, password=password) if password else PdfReader(source_path)
+        writer = PdfWriter()
+        for page_index in range(start, stop):
+            writer.add_page(reader.pages[page_index])
+
+        batch_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf", dir=directory) as tmp:
+                batch_path = tmp.name
+            with open(batch_path, "wb") as handle:
+                writer.write(handle)
+            return partition(filename=batch_path, **kwargs)
+        finally:
+            if batch_path and os.path.exists(batch_path):
+                os.unlink(batch_path)
+
+    @staticmethod
+    def _pdf_page_count(path: str, password: str | None = None) -> int | None:
+        """Page count via ``pypdf`` (guaranteed by ``unstructured[all-docs]``), or ``None``.
+
+        ``None`` means "cannot split safely" (missing pypdf, encrypted without/with a wrong
+        password, corrupt file): the caller then falls back to one whole-file partition.
+        """
+        try:
+            from pypdf import PdfReader
+            from pypdf.errors import PyPdfError
+        except ImportError:  # pragma: no cover - always present with unstructured[all-docs]
+            return None
+        try:
+            reader = PdfReader(path, password=password) if password else PdfReader(path)
+            return len(reader.pages)
+        except (PyPdfError, OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _normalize_languages(
+        elements: list[Any],
+        apply_lang_metadata: Callable[..., Iterator[Any]],
+        languages: Any,
+    ) -> list[Any]:
+        """Recompute languages over the whole document when per-batch detection disagrees.
+
+        unstructured auto-detects language from the text it sees in a single call. Page
+        batches see less text, so their ``languages`` can differ page by page; the whole-
+        file run detects over all elements. When batches disagree, re-detect over the
+        merged elements and let ``detect_language_per_element``/explicit languages win.
+        """
+        if not elements or languages not in (None, [], ["auto"]):
+            return elements
+        observed = {tuple(element.metadata.languages or ()) for element in elements}
+        if len(observed) <= 1:
+            return elements
+        return list(apply_lang_metadata(elements=elements, languages=languages or None))

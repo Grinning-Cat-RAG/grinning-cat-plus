@@ -35,6 +35,24 @@ def _with_slide(metadata: Dict[str, Any], slide: Any) -> Dict[str, Any]:
     return metadata if slide is None else {**metadata, "slide": slide}
 
 
+def _page_range(metadata: Dict[str, Any], source_chunks: Iterable[Dict[str, Any]] | None = None) -> Dict[str, int]:
+    """``page_start``/``page_end`` from the page numbers of the chunk's source elements.
+
+    The chunker merges up to 25 pages, so the citation page range is the min/max ``page_number``
+    of the elements that ended up in the chunk (their ``source_chunks``). Chunks with no page
+    information get nothing: sources such as plain text or HTML have no page to cite.
+    """
+    elements = source_chunks if source_chunks is not None else metadata.get("source_chunks") or []
+    pages = [
+        (element.get("metadata") or {}).get("page_number")
+        for element in elements
+    ]
+    numbers = sorted(page for page in pages if isinstance(page, int))
+    if not numbers and isinstance(metadata.get("page_number"), int):
+        numbers = [metadata["page_number"]]
+    return {"page_start": numbers[0], "page_end": numbers[-1]} if numbers else {}
+
+
 class SemanticChunker(EmbeddedBaseChunker):
     def __init__(self, cluster_threshold: float, similarity_threshold: float, max_tokens: int):
         super().__init__()
@@ -57,7 +75,10 @@ class SemanticChunker(EmbeddedBaseChunker):
         return [
             Document(
                 page_content=chunk["text"],
-                metadata=_with_slide({"source_chunks": chunk.get("metadata", [])}, slide),
+                metadata=_with_slide(
+                    {"source_chunks": chunk.get("metadata", []), **_page_range({}, chunk.get("metadata", []))},
+                    slide,
+                ),
             )
             for slide, texts in _slide_runs(documents)
             for chunk in self.splitter.chunk(texts)
@@ -90,7 +111,10 @@ class HTMLSemanticChunker(BaseChunker):
         # header named "slide" cannot overwrite it. Other metadata stays the splitter's own.
         return await asyncio.to_thread(
             lambda: [
-                Document(page_content=chunk.page_content, metadata=_with_slide(chunk.metadata, doc.metadata.get("slide")))
+                Document(
+                    page_content=chunk.page_content,
+                    metadata=_with_slide({**chunk.metadata, **_page_range(chunk.metadata)}, doc.metadata.get("slide")),
+                )
                 for doc in docs
                 for chunk in self.splitter.split_text(doc.page_content)
             ]
@@ -246,6 +270,7 @@ class MathAwareSemanticChunker(EmbeddedBaseChunker):
                 metadata=_with_slide(
                     {
                         "source_chunks": chunk.get("metadata", []),
+                        **_page_range({}, chunk.get("metadata", [])),
                         "has_formula": chunk.get("has_formula", False),
                         "formula_count": chunk.get("formula_count", 0),
                     },
