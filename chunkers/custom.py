@@ -273,6 +273,11 @@ class MathAwareSemanticChunker(EmbeddedBaseChunker):
                         **_page_range({}, chunk.get("metadata", [])),
                         "has_formula": chunk.get("has_formula", False),
                         "formula_count": chunk.get("formula_count", 0),
+                        **(
+                            {"oversized_formula": True}
+                            if chunk.get("oversized_formula")
+                            else {}
+                        ),
                     },
                     slide,
                 ),

@@ -53,6 +53,58 @@ class BaseSemanticChunker(ABC):
         # fallback: conservative ~3 chars/token, never an undercount
         return max(1, len(text) // 3)
 
+    def _atomic_spans(self, text: str) -> List[Tuple[int, int]]:
+        """Spans that budget splitting must keep whole (none by default)."""
+        return []
+
+    def _split_text_to_budget(
+        self,
+        text: str,
+        budget: int,
+        atomic_spans: Optional[List[Tuple[int, int]]] = None,
+    ) -> List[Tuple[str, bool]]:
+        """Split *text* into pieces within *budget* tokens.
+
+        Spans in *atomic_spans* (e.g. formulas) are kept whole. A single atomic
+        span that alone exceeds *budget* is emitted as its own piece and flagged
+        ``True`` so callers can record it instead of looping or dropping text.
+        """
+        if not text or budget <= 0 or self._count_tokens(text) <= budget:
+            return [(text, False)]
+
+        units: List[Tuple[str, bool]] = []
+        pos = 0
+        for start, end in sorted(atomic_spans or []):
+            if start < pos:
+                continue
+            if start > pos:
+                units.extend((word, False) for word in text[pos:start].split())
+            units.append((text[start:end], True))
+            pos = end
+        if pos < len(text):
+            units.extend((word, False) for word in text[pos:].split())
+
+        pieces: List[Tuple[str, bool]] = []
+        i = 0
+        n = len(units)
+        while i < n:
+            unit_text, is_atomic = units[i]
+            if self._count_tokens(unit_text) > budget:
+                pieces.append((unit_text, is_atomic))
+                i += 1
+                continue
+            lo, hi = i + 1, n
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                candidate = " ".join(unit for unit, _ in units[i:mid])
+                if self._count_tokens(candidate) <= budget:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            pieces.append((" ".join(unit for unit, _ in units[i:lo]), False))
+            i = lo
+        return pieces
+
     def _fit_to_embed_budget(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Pre-split any chunk whose text is too large for the embedder.
 
@@ -73,37 +125,10 @@ class BaseSemanticChunker(ABC):
             if not text or self._count_tokens(text) <= budget:
                 fitted.append(chunk)
                 continue
-
-            # Exact, linear split: coarse chars/estimate pass, then refine each
-            # overshooting candidate by measuring word-by-word near the boundary
-            # (does NOT re-encode the whole growing candidate at every word).
-            words = text.split()
-            # avg tokens per word for THIS text (sampled on 200 words)
-            sample_tokens = max(1, self._count_tokens(" ".join(words[:200])))
-            approx_tpw = sample_tokens / max(1, len(words[:200]))
-            per_chunk_words = max(1, int(budget / approx_tpw))
-
-            for start in range(0, len(words), per_chunk_words):
-                part = words[start:start + per_chunk_words]
-                text_part = " ".join(part)
-                if self._count_tokens(text_part) <= budget:
-                    fitted.append({**chunk, "text": text_part})
-                    continue
-                # refine: shave words until exactly within budget (linear)
-                lo, hi = 0, len(part)
-                while lo < hi:
-                    mid = (lo + hi + 1) // 2
-                    if self._count_tokens(" ".join(part[:mid])) <= budget:
-                        lo = mid
-                    else:
-                        hi = mid - 1
-                if lo == 0:
-                    # single word alone exceeds budget (pathological): emit it
-                    lo = 1
-                fitted.append({**chunk, "text": " ".join(part[:lo])})
-                # push the remainder into the next slice, if any
-                if lo < len(part):
-                    words[start + lo: start + len(part)] = part[lo:]
+            for piece, _oversized in self._split_text_to_budget(
+                text, budget, self._atomic_spans(text)
+            ):
+                fitted.append({**chunk, "text": piece})
         return fitted
 
     def _calculate_clusters(self, adjusted: np.ndarray, n: int) -> List:
@@ -254,25 +279,58 @@ class MathAwareSemanticChunker(BaseSemanticChunker):
             restored = restored.replace(placeholder, formula)
         return restored
 
+    @staticmethod
+    def _formula_spans(text: str) -> List[Tuple[int, int]]:
+        """Return non-overlapping ``(start, end)`` spans of formulas in *text*."""
+        spans: List[Tuple[int, int]] = []
+        patterns = [
+            (DISPLAY_FORMULA, re.DOTALL),
+            (LATEX_ENV, re.DOTALL),
+            (INLINE_FORMULA, 0),
+        ]
+        for pattern, flags in patterns:
+            for match in re.finditer(pattern, text, flags):
+                start, end = match.span()
+                overlaps = any(
+                    start < existing_end and existing_start < end
+                    for existing_start, existing_end in spans
+                )
+                if overlaps:
+                    continue
+                spans.append((start, end))
+        spans.sort()
+        return spans
+
+    def _atomic_spans(self, text: str) -> List[Tuple[int, int]]:
+        return self._formula_spans(text)
+
     def _chunk(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         def _flush() -> None:
             restored = self._restore_formulas(current_text, current_fmap)
             formula_cnt = len(current_fmap)
-            merged_chunks.append({
-                "text": restored,
-                "metadata": current_meta,
-                "has_formula": formula_cnt > 0,
-                "formula_count": formula_cnt,
-            })
+            for piece, oversized_formula in self._split_text_to_budget(
+                restored, self._token_budget(), self._formula_spans(restored)
+            ):
+                entry = {
+                    "text": piece,
+                    "metadata": current_meta,
+                    "has_formula": formula_cnt > 0,
+                    "formula_count": formula_cnt,
+                }
+                if oversized_formula:
+                    entry["oversized_formula"] = True
+                merged_chunks.append(entry)
 
         # ---- Step 1: protect formulas per chunk with unique placeholders
         formula_maps: List[Dict[str, str]] = []
         protected_chunks: List[Dict[str, Any]] = []
+        restored_texts: List[str] = []
 
         for idx, chunk in enumerate(chunks):
             p_text, f_map = self._protect_formulas(chunk["text"], chunk_index=idx)
             formula_maps.append(f_map)
             protected_chunks.append({**chunk, "text": p_text})
+            restored_texts.append(self._restore_formulas(p_text, f_map))
 
         # ---- Step 2: compute embeddings on formula-protected text
         texts = [c["text"] for c in protected_chunks]
@@ -306,22 +364,30 @@ class MathAwareSemanticChunker(BaseSemanticChunker):
 
         for group in cluster_groups.values():
             current_text: str = ""
+            current_restored: str = ""
             current_meta: List[Any] = []
             current_fmap: Dict[str, str] = {}
 
-            for _idx, chunk, f_map in group:
+            for idx, chunk, f_map in group:
                 next_text = (current_text + " " + chunk["text"]).strip()
-                num_tokens = self._count_tokens(next_text)
+                next_restored = (current_restored + " " + restored_texts[idx]).strip()
+                merged_fmap = {**current_fmap, **f_map}
+                over_budget = (
+                    self._count_tokens(next_text) > self._token_budget()
+                    or self._count_tokens(next_restored) > self._token_budget()
+                )
 
-                if current_text and num_tokens > self._token_budget():
+                if current_text and over_budget:
                     _flush()
                     current_text = chunk["text"]
+                    current_restored = restored_texts[idx]
                     current_meta = [chunk]
                     current_fmap = dict(f_map)
                 else:
                     current_text = next_text
+                    current_restored = next_restored
                     current_meta.append(chunk)
-                    current_fmap.update(f_map)
+                    current_fmap = merged_fmap
 
             if current_text:
                 _flush()
