@@ -57,6 +57,21 @@ def test_mimetype_wins_over_source_extension(spy_partition, isolated_tmp):
     assert list(isolated_tmp.iterdir()) == []
 
 
+def test_none_text_element_does_not_crash(monkeypatch, isolated_tmp):
+    """Some PDF partitioner elements have ``text=None``; ``str(element)`` raises TypeError."""
+    import unstructured.partition.auto as auto
+
+    def fake_partition(filename, **kwargs):
+        return [_Element("before", _Meta({"page_number": 1})), _Element(None, _Meta({"page_number": 1})), _Element("after", _Meta({"page_number": 2}))]
+
+    monkeypatch.setattr(auto, "partition", fake_partition)
+
+    docs = list(UnstructuredParser(strategy="fast").lazy_parse(Blob(data=b"%PDF", mimetype="application/pdf", path="x.pdf")))
+
+    assert [d.page_content for d in docs] == ["before", "", "after"]
+    assert [d.metadata.get("page_number") for d in docs] == [1, 1, 2]
+
+
 def test_url_source_without_extension_uses_mimetype(spy_partition, isolated_tmp):
     blob = Blob(data=b"PK", mimetype=DOCX_MIME, path="https://host/download?id=3")
     list(UnstructuredParser().lazy_parse(blob))

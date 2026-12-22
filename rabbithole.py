@@ -65,22 +65,11 @@ def _get_unstructured_supported_mimetypes() -> Dict[str, object]:
     return supported
 
 
-@hook(priority=1)
-async def rabbithole_instantiates_parsers(file_handlers: Dict, cat) -> Dict:
-    lizard = BillTheLizard()
-    sp = ServiceFactory(
-        agent_key=lizard.agent_key,
-        hook_manager=lizard.plugin_manager,
-        factory_allowed_handler_name="factory_allowed_embedders",
-        setting_category="embedder",
-        schema_name="languageEmbedderName",
-    )
+PARSER_FINGERPRINT_VERSION = "grinning_cat_plus.parsers.v1"
 
-    embedder_config: EmbedderSettings | None = await sp.get_config_class_from_adapter(await lizard.embedder())
-    if not embedder_config:
-        return file_handlers
 
-    is_multimodal = embedder_config.is_multimodal()
+def _unstructured_up_options(is_multimodal: bool) -> Dict:
+    """The unstructured options for the active embedder, shared by parsing and its reuse fingerprint."""
     up_options = {
         "strategy": "hi_res",
         "extract_image_block_to_payload": True,
@@ -96,6 +85,58 @@ async def rabbithole_instantiates_parsers(file_handlers: Dict, cat) -> Dict:
     # with its own soffice: shared profile, no timeout). Only the message is indexed; attachments
     # are not indexed by this plugin.
     up_options["process_attachments"] = False
+    # Tesseract packs installed in the image: eng + ita. Also used by
+    # unstructured's language metadata handling.
+    up_options["languages"] = ["eng", "ita"]
+    return up_options
+
+
+async def _embedder_is_multimodal() -> bool | None:
+    """Whether the active embedder is multimodal, or None when its configuration is unavailable."""
+    lizard = BillTheLizard()
+    sp = ServiceFactory(
+        agent_key=lizard.agent_key,
+        hook_manager=lizard.plugin_manager,
+        factory_allowed_handler_name="factory_allowed_embedders",
+        setting_category="embedder",
+        schema_name="languageEmbedderName",
+    )
+    embedder_config: EmbedderSettings | None = await sp.get_config_class_from_adapter(await lizard.embedder())
+    if not embedder_config:
+        return None
+    return bool(embedder_config.is_multimodal())
+
+
+@hook(priority=0)
+async def rabbithole_parsing_settings(settings: Dict, cat) -> Dict:
+    """Declare the material parser configuration in the parsing reuse fingerprint."""
+    is_multimodal = await _embedder_is_multimodal()
+    if is_multimodal is None:
+        return settings
+    settings.update({
+        "fingerprint_version": PARSER_FINGERPRINT_VERSION,
+        "multimodal": is_multimodal,
+        "unstructured": _unstructured_up_options(is_multimodal),
+        "parsers": {
+            "unstructured": "UnstructuredParser",
+            "excel": "ExcelParser",
+            "ods": "OdsParser",
+            "libreoffice": "LibreOfficeConversionParser",
+            "youtube": "YoutubeParser",
+            "audio": "FasterWhisperParser",
+            "html": "RawHTMLParser",
+        },
+    })
+    return settings
+
+
+@hook(priority=1)
+async def rabbithole_instantiates_parsers(file_handlers: Dict, cat) -> Dict:
+    is_multimodal = await _embedder_is_multimodal()
+    if is_multimodal is None:
+        return file_handlers
+
+    up_options = _unstructured_up_options(is_multimodal)
     word_parser = UnstructuredParser(**up_options)
     powerpoint_parser = UnstructuredParser(**up_options)
 

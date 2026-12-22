@@ -133,6 +133,7 @@ def test_ooxml_formats_go_straight_to_unstructured(rabbithole, multimodal):
     assert type(handlers[DOCX_MIME]) is UnstructuredParser
     expected_strategy = "hi_res" if multimodal else "fast"
     assert handlers[PPTX_MIME]._partition_kwargs["strategy"] == expected_strategy
+    assert handlers[PPTX_MIME]._partition_kwargs["languages"] == ["eng", "ita"]
 
 
 def test_no_embedder_config_leaves_handlers_untouched(rabbithole, monkeypatch):

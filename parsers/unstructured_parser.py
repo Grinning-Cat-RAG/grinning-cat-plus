@@ -98,7 +98,15 @@ class UnstructuredParser(BaseBlobParser):
                 # slides as pages; expose it as ``slide`` too, which the chunkers keep per chunk.
                 if is_presentation and "page_number" in metadata:
                     metadata["slide"] = metadata["page_number"]
-                yield Document(page_content=str(element), metadata=metadata)
+                text = getattr(element, "text", None)
+                if not isinstance(text, str):
+                    try:
+                        text = str(element)
+                    except TypeError:
+                        text = ""
+                    if not isinstance(text, str):
+                        text = ""
+                yield Document(page_content=text, metadata=metadata)
         finally:
             if temp_path and os.path.exists(temp_path):
                 os.unlink(temp_path)
