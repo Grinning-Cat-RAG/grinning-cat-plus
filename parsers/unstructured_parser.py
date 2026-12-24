@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import os
 import tempfile
 from collections import deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.document_loaders import BaseBlobParser, Blob
 from langchain_core.documents import Document
+
+if TYPE_CHECKING:
+    from cat.core_plugins.base_plugin.parsers.pdf_streaming import PdfStreamingOptions
 
 # Formats whose magic bytes resolve to application/zip rather than the real type.
 # We force the correct content_type so unstructured picks the right partitioner.
@@ -30,6 +34,32 @@ def _last_modified(path: str) -> str | None:
     if not os.path.isfile(path):
         return None
     return dt.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+class _DocumentMetadata:
+    """Expose a LangChain Document metadata dict as an unstructured metadata object."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._data = data
+
+    @property
+    def languages(self) -> Any:
+        return self._data.get("languages")
+
+    @languages.setter
+    def languages(self, value: Any) -> None:
+        self._data["languages"] = value
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self._data)
+
+
+class _DocumentElement:
+    """Expose a LangChain Document as an unstructured element for ``apply_lang_metadata``."""
+
+    def __init__(self, document: Document) -> None:
+        self.text = document.page_content
+        self.metadata = _DocumentMetadata(document.metadata)
 
 
 class UnstructuredParser(BaseBlobParser):
@@ -117,6 +147,102 @@ class UnstructuredParser(BaseBlobParser):
         if (blob.mimetype or "").lower() == _PDF_MIME:
             return True
         return source_suffix == ".pdf"
+
+    def pdf_streaming_options(self) -> PdfStreamingOptions:
+        """Expose the options used by the core PDF page-streaming protocol.
+
+        ``mode="page"`` keeps the per-page Documents unchanged: unlike ``PyMuPDFParser``,
+        ``UnstructuredParser`` yields one Document per element (not one joined Document), so
+        reconstruction is the ordered concatenation of the per-page Documents.
+        """
+        from cat.core_plugins.base_plugin.parsers.pdf_streaming import PdfStreamingOptions
+
+        return PdfStreamingOptions(
+            mode="page",
+            password=self._partition_kwargs.get("password"),
+            max_in_flight=self._max_in_flight,
+        )
+
+    def parse_pdf_page(
+        self, page_pdf: bytes, page_index: int, metadata: dict[str, Any]
+    ) -> tuple[list[Document], list[dict]]:
+        """Parse one one-page PDF into its text Documents and image records.
+
+        Runs ``partition`` on the one-page PDF with the parser's configured options and
+        ``starting_page_number=page_index + 1``. Text Documents keep the element order and
+        metadata (with the transient ``image_base64`` payload removed); each image element
+        yields an image record with decoded bytes, MIME type and metadata. No state is kept
+        between pages and no batch thread pool is used.
+        """
+        try:
+            from unstructured.partition.auto import partition
+        except ImportError as exc:  # pragma: no cover
+            raise ImportError(
+                "unstructured is required: install the `unstructured[all-docs]` "
+                "dependency declared in pyproject.toml."
+            ) from exc
+
+        kwargs: dict[str, Any] = dict(self._partition_kwargs)
+        kwargs["starting_page_number"] = page_index + 1
+        source = metadata.get("source") if isinstance(metadata, dict) else None
+        temp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                temp_path = tmp.name
+                tmp.write(page_pdf)
+            kwargs.setdefault("metadata_filename", source or temp_path)
+            elements = partition(filename=temp_path, **kwargs)
+            return self._elements_to_page_output(elements)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    @staticmethod
+    def _elements_to_page_output(elements: list[Any]) -> tuple[list[Document], list[dict]]:
+        """Convert one page's unstructured elements into text Documents and image records."""
+        documents: list[Document] = []
+        images: list[dict] = []
+        for element in elements:
+            metadata = element.metadata.to_dict() if hasattr(element.metadata, "to_dict") else {}
+            metadata = dict(metadata)
+            image_base64 = metadata.pop("image_base64", None)
+            if image_base64:
+                images.append({
+                    "image_bytes": base64.b64decode(image_base64),
+                    "image_mime_type": metadata.get("image_mime_type", "image/jpeg"),
+                    "metadata": dict(metadata),
+                })
+            text = getattr(element, "text", None)
+            if not isinstance(text, str):
+                try:
+                    text = str(element)
+                except TypeError:
+                    text = ""
+                if not isinstance(text, str):
+                    text = ""
+            documents.append(Document(page_content=text, metadata=metadata))
+        return documents, images
+
+    def finalize_pdf_documents(self, documents: list[Document]) -> list[Document]:
+        """Apply whole-document language normalization to the collected per-page Documents.
+
+        Per-page parsing detects languages from a single page. Call this once after collecting
+        the text Documents of every page (todo 4) to run the same whole-document
+        ``apply_lang_metadata``/``_normalize_languages`` logic as ``_partition_pdf``, so the
+        language metadata matches a single whole-file run. Returns a new list of Documents.
+        """
+        if not documents:
+            return []
+        from unstructured.partition.common.lang import apply_lang_metadata
+
+        elements = [_DocumentElement(document) for document in documents]
+        normalized = self._normalize_languages(
+            elements, apply_lang_metadata, self._partition_kwargs.get("languages")
+        )
+        return [
+            Document(page_content=element.text, metadata=element.metadata.to_dict())
+            for element in normalized
+        ]
 
     def _partition_pdf(
         self,

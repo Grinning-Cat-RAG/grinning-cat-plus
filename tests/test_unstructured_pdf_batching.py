@@ -6,6 +6,7 @@ reconstruction is equivalent and that the in-flight budget is respected.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 
@@ -222,4 +223,60 @@ def test_large_pdf_stays_within_in_flight_ceiling(tracking_partition, tmp_path, 
     assert tracking_partition["calls"] >= total_pages // 2
     assert [doc.metadata["page_number"] for doc in docs] == list(range(1, total_pages + 1))
     assert [doc.page_content for doc in docs] == [f"page {i}" for i in range(1, total_pages + 1)]
+    assert list(isolated_tmp.iterdir()) == []
+
+
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+
+def test_characterization_current_unstructured_parser_contract(tmp_path, isolated_tmp):
+    """Pin the pre-streaming UnstructuredParser behavior the page provider must preserve."""
+    pdf_bytes = _make_pdf(tmp_path / "doc.pdf", _PAGE_TEXTS)
+    blob = Blob(data=pdf_bytes, mimetype=PDF_MIME, path="doc.pdf")
+
+    single = list(
+        UnstructuredParser(strategy="fast", pages_per_batch=len(_PAGE_TEXTS)).lazy_parse(blob)
+    )
+    batched = list(
+        UnstructuredParser(strategy="fast", pages_per_batch=1, max_in_flight=2).lazy_parse(blob)
+    )
+
+    assert [doc.page_content for doc in batched] == [doc.page_content for doc in single]
+    assert [doc.metadata.get("page_number") for doc in batched] == [
+        doc.metadata.get("page_number") for doc in single
+    ]
+    assert [_normalized(doc.metadata) for doc in batched] == [
+        _normalized(doc.metadata) for doc in single
+    ]
+    assert [doc.metadata.get("languages") for doc in batched] == [
+        doc.metadata.get("languages") for doc in single
+    ]
+    assert {doc.metadata.get("filename") for doc in batched} == {"doc.pdf"}
+    assert list(isolated_tmp.iterdir()) == []
+
+
+def test_characterization_non_pdf_path_unchanged(monkeypatch, isolated_tmp):
+    """Non-PDF formats still use one partition call with the forced MIME and slide metadata."""
+    import unstructured.partition.auto as auto
+
+    calls = []
+
+    def fake_partition(filename, **kwargs):
+        calls.append({"filename": filename, "exists": os.path.exists(filename), **kwargs})
+        return [_Element("hello", {"page_number": 1})]
+
+    monkeypatch.setattr(auto, "partition", fake_partition)
+    docs = list(
+        UnstructuredParser(strategy="fast").lazy_parse(
+            Blob(data=b"PK", mimetype=PPTX_MIME, path="deck.odp")
+        )
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["content_type"] == PPTX_MIME
+    assert calls[0]["filename"].endswith(".pptx")
+    assert calls[0]["exists"]
+    assert calls[0]["metadata_filename"] == "deck.odp"
+    assert [doc.page_content for doc in docs] == ["hello"]
+    assert docs[0].metadata == {"page_number": 1, "slide": 1}
     assert list(isolated_tmp.iterdir()) == []
