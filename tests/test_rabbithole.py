@@ -288,11 +288,53 @@ def test_conversion_hook_is_registered_and_delegates(rabbithole, fake_soffice, t
 
     hook_fn = rabbithole.rabbithole_converts_source_to_pdf
     workdir = tmp_path / "work"
-    pdf = hook_fn(Blob(data=b"CONTENUTO", mimetype="text/plain", path="nota.txt"), workdir)
+    pdf = asyncio.run(hook_fn(Blob(data=b"CONTENUTO", mimetype="text/plain", path="nota.txt"), workdir))
     assert pdf is not None
     assert pdf.read_bytes() == b"CONVERTED:CONTENUTO"
     assert pdf.resolve().is_relative_to(workdir.resolve())
-    assert hook_fn(Blob(data=b"audio", mimetype="audio/mpeg", path="a.mp3"), workdir) is None
+    assert asyncio.run(hook_fn(Blob(data=b"audio", mimetype="audio/mpeg", path="a.mp3"), workdir)) is None
+
+
+def test_conversion_hook_runs_conversion_off_the_event_loop(rabbithole, monkeypatch, tmp_path):
+    import threading
+    import time
+
+    from langchain_core.document_loaders import Blob
+
+    events: list[str] = []
+    seen: dict[str, int] = {}
+
+    def blocking_convert(blob, workdir):
+        seen["thread"] = threading.get_ident()
+        events.append("convert-start")
+        time.sleep(0.15)
+        events.append("convert-end")
+        path = workdir / "converted.pdf"
+        path.write_bytes(b"%PDF")
+        return path
+
+    monkeypatch.setattr(rabbithole, "convert_source_to_pdf", blocking_convert)
+    blob = Blob(data=b"x", mimetype="text/plain", path="a.txt")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    main_thread = threading.get_ident()
+
+    async def scenario():
+        task = asyncio.create_task(rabbithole.rabbithole_converts_source_to_pdf(blob, workdir))
+        for _ in range(200):
+            if "convert-start" in events:
+                break
+            await asyncio.sleep(0.001)
+        assert "convert-start" in events
+        assert "convert-end" not in events, "the event loop must be free while conversion runs"
+        events.append("loop-tick")
+        return await task
+
+    result = asyncio.run(scenario())
+
+    assert result == workdir / "converted.pdf"
+    assert seen["thread"] != main_thread
+    assert events == ["convert-start", "loop-tick", "convert-end"]
 
 
 def test_import_downloads_exactly_the_nltk_data_the_plugin_uses(rabbithole):

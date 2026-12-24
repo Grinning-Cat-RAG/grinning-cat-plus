@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import shutil
 from pathlib import Path
@@ -111,9 +112,13 @@ async def _embedder_is_multimodal() -> bool | None:
 
 
 @hook(priority=1)
-def rabbithole_converts_source_to_pdf(blob: Blob, workdir: Path, cat=None) -> Path | None:
-    """Convert approved non-PDF sources (Office/ODF, RTF, HTML, TXT, CSV, images) to a temporary PDF."""
-    return convert_source_to_pdf(blob, workdir)
+async def rabbithole_converts_source_to_pdf(blob: Blob, workdir: Path, cat=None) -> Path | None:
+    """Convert approved non-PDF sources (Office/ODF, RTF, HTML, TXT, CSV, images) to a temporary PDF.
+
+    The conversion (LibreOffice/PyMuPDF) is blocking, so it runs in a worker thread: the event loop
+    stays responsive while a document converts.
+    """
+    return await asyncio.to_thread(convert_source_to_pdf, blob, workdir)
 
 
 @hook(priority=0)
