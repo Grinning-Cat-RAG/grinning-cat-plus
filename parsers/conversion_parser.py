@@ -11,7 +11,9 @@ from . import libreoffice
 
 PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-_TARGET_MIMES: dict[str, str] = {"pptx": PPTX_MIME, "docx": DOCX_MIME}
+PDF_MIME = "application/pdf"
+_TARGET_MIMES: dict[str, str] = {"pptx": PPTX_MIME, "docx": DOCX_MIME, "pdf": PDF_MIME}
+_OOXML_TARGET_EXTS = frozenset({"docx", "pptx"})
 _ZIP_MAGIC = b"PK\x03\x04"
 # Legacy binary (OLE) formats: if their bytes are a ZIP, the file is already the OOXML target
 # (servers often label .docx / .pptx as msword / ms-powerpoint). ODP is a ZIP by nature.
@@ -21,14 +23,15 @@ _LEGACY_BINARY_EXTS = frozenset({".doc", ".ppt"})
 class LibreOfficeConversionParser(BaseBlobParser):
     """Convert a document with LibreOffice, then delegate the result to ``inner``.
 
-    Used for the formats unstructured cannot read directly: ODP (no partitioner at all) and
-    legacy DOC / PPT, which unstructured would convert by launching ``soffice`` itself, with the
-    shared profile and no timeout. Here every conversion is bounded and isolated (see
-    ``libreoffice.convert``), then the converted file goes through the same parser (and options)
-    used for its target format. The converted blob keeps the original source and metadata, and
-    the documents keep the original ``filetype`` (the uploaded format, not the intermediate one).
-    The conversion directory is removed before the first document is yielded, so a consumer
-    that stops early leaks nothing.
+    Used for the formats unstructured cannot read directly: ODP (no partitioner at all), legacy
+    DOC / PPT, which unstructured would convert by launching ``soffice`` itself, with the
+    shared profile and no timeout, and the non-PDF to PDF conversion. Here every conversion is
+    bounded and isolated (see ``libreoffice.convert``), then the converted file goes through
+    the same parser (and options) used for its target format. The converted blob keeps the
+    original source and metadata, and the documents keep the original ``filetype`` (the
+    uploaded format, not the intermediate one). The legacy ZIP shortcut only applies to OOXML
+    targets (``docx``/``pptx``), never to the ``pdf`` target. The conversion directory is
+    removed before the first document is yielded, so a consumer that stops early leaks nothing.
     """
 
     def __init__(
@@ -70,7 +73,11 @@ class LibreOfficeConversionParser(BaseBlobParser):
 
     def lazy_parse(self, blob: Blob) -> Iterator[Document]:
         data = blob.as_bytes()
-        if self._source_ext in _LEGACY_BINARY_EXTS and data.startswith(_ZIP_MAGIC):
+        if (
+            self._target_ext in _OOXML_TARGET_EXTS
+            and self._source_ext in _LEGACY_BINARY_EXTS
+            and data.startswith(_ZIP_MAGIC)
+        ):
             yield from self._inner.lazy_parse(self._target_blob(blob, data))
             return
         for doc in self._inner.lazy_parse(self._convert(blob)):

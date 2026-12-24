@@ -28,7 +28,7 @@ The plugin also adds multimodal parsing behavior (notably image handling) when t
 - `embedder/`: embedder config models and custom adapters
 - `chunker/`: chunker config models and implementations
 - `file_manager/`: storage/file manager config models and implementations
-- `parsers/`: parser implementations for unstructured content, LibreOffice conversion (DOC, PPT, ODP), spreadsheets, audio and YouTube
+- `parsers/`: parser implementations for unstructured content, LibreOffice conversion (DOC, PPT, ODP and PDF targets), source-to-PDF conversion, spreadsheets, audio and YouTube
 
 ## Registered providers
 
@@ -135,6 +135,7 @@ The parser hook `rabbithole_instantiates_parsers` dynamically switches behavior 
   - to support all mime types supported by unstructured you must install the packages
     - libmagic-dev poppler-utils tesseract-ocr tesseract-ocr-{eng,ita} pandoc qpdf "libreoffice-*-nogui"
 - `parsers/youtube_parser.py` fetches transcript text for YouTube sources (languages set to `en` and `it`)
+- `parsers/source_to_pdf.py` implements the core `rabbithole_converts_source_to_pdf(blob, workdir)` hook: Office/ODF (DOC/DOCX/PPT/PPTX/XLS/XLSX/ODT/ODS/ODP), RTF, HTML, TXT and CSV are converted to a temporary PDF through LibreOffice (`pdf` target, isolated profile, timeout and process-group cleanup), and images (`image/png|jpeg|gif|bmp|tiff|webp`) are wrapped into a one-page PDF with PyMuPDF. Audio/video, JSON, Markdown and code return `None`. Inputs use fixed ASCII names inside the caller-owned `workdir`; the converted PDF is temporary and the caller deletes `workdir` after parsing, so no full converted PDF artifact is persisted.
 - `rabbithole.py` downloads the NLTK `punkt_tab` data (sentence tokenizer of the NLTK chunker) at import time
 
 ## Installation

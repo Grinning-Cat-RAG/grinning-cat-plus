@@ -200,3 +200,40 @@ def test_odp_is_zip_too_and_is_still_converted(fake_soffice, isolated_tmp):
     list(_parser(inner).lazy_parse(_blob(ODP_MIME, "f.odp", b"PK\x03\x04odp")))
     assert inner.blobs[0].as_bytes() == b"CONVERTED:PK\x03\x04odp"
     assert len(fake_soffice.calls()) == 1
+
+
+PDF_MIME = "application/pdf"
+PDF_FORMATS = [
+    pytest.param(PPTX_MIME, ".pptx", id="pptx"),
+    pytest.param(DOCX_MIME, ".docx", id="docx"),
+    pytest.param(ODP_MIME, ".odp", id="odp"),
+    pytest.param(PPT_MIME, ".ppt", id="ppt"),
+    pytest.param(DOC_MIME, ".doc", id="doc"),
+]
+
+
+@pytest.mark.parametrize("mime,source_ext", PDF_FORMATS)
+def test_pdf_target_converts_and_delegates_with_application_pdf(fake_soffice, isolated_tmp, mime, source_ext):
+    inner = RecordingParser()
+    docs = list(_parser(inner, source_ext, "pdf").lazy_parse(_blob(mime, f"Documento è{source_ext}")))
+    assert [doc.page_content for doc in docs] == ["doc0", "doc1"]
+    [received] = inner.blobs
+    assert received.mimetype == PDF_MIME
+    assert received.as_bytes() == b"CONVERTED:BYTES"
+    assert received.source == f"Documento è{source_ext}"
+    [call] = fake_soffice.calls()
+    assert "--convert-to pdf " in call
+    assert call.endswith(f"/input{source_ext}")
+    assert list(isolated_tmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("mime,source_ext", [(DOC_MIME, ".doc"), (PPT_MIME, ".ppt")])
+def test_legacy_zip_bytes_are_not_taken_as_pdf(fake_soffice, isolated_tmp, mime, source_ext):
+    """The legacy ZIP shortcut is only for OOXML targets: a .doc/.ppt labeled ZIP must become a PDF."""
+    inner = RecordingParser(n_docs=1)
+    data = b"PK\x03\x04 rest"
+    list(_parser(inner, source_ext, "pdf").lazy_parse(_blob(mime, f"legacy{source_ext}", data)))
+    [received] = inner.blobs
+    assert received.mimetype == PDF_MIME
+    assert received.as_bytes() == b"CONVERTED:" + data
+    assert len(fake_soffice.calls()) == 1

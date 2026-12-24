@@ -42,6 +42,14 @@ def test_success_returns_converted_file_and_uses_isolated_profile(fake_soffice, 
     assert f"-env:UserInstallation={(tmp_path / 'profile').as_uri()}" in call
 
 
+def test_convert_accepts_pdf_target(fake_soffice, tmp_path):
+    out = libreoffice.convert(_src(tmp_path, "input.docx", b"DOC"), "pdf", tmp_path)
+    assert out == tmp_path / "out" / "input.pdf"
+    assert out.read_bytes() == b"CONVERTED:DOC"
+    [call] = fake_soffice.calls()
+    assert "--convert-to pdf " in call
+
+
 def test_nonzero_exit_raises_with_output(fake_soffice, tmp_path):
     fake_soffice.mode("fail")
     with pytest.raises(RuntimeError, match=r"exit 3.*boom"):

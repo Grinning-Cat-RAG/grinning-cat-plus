@@ -21,16 +21,26 @@ from tests.test_conversion_parser import DOC_MIME, ODP_MIME, PPT_MIME, Recording
 
 FAILING_MODES = ["fail", "nooutput", "badbytes", "hang"]
 ZIP_MAGIC = b"PK\x03\x04"
+PDF_MIME = "application/pdf"
 
 
 def _already_target(conversion, data: bytes) -> bool:
     """Model: DOC / PPT bytes that are a ZIP are already DOCX / PPTX: no LibreOffice involved."""
-    return conversion[1] in {".doc", ".ppt"} and data.startswith(ZIP_MAGIC)
+    return (
+        conversion[2] in {"docx", "pptx"}
+        and conversion[1] in {".doc", ".ppt"}
+        and data.startswith(ZIP_MAGIC)
+    )
+
+
 # (source mime, source extension, target extension, target mime)
 CONVERSIONS = [
     (ODP_MIME, ".odp", "pptx", PPTX_MIME),
     (PPT_MIME, ".ppt", "pptx", PPTX_MIME),
     (DOC_MIME, ".doc", "docx", DOCX_MIME),
+    (ODP_MIME, ".odp", "pdf", PDF_MIME),
+    (PPT_MIME, ".ppt", "pdf", PDF_MIME),
+    (DOC_MIME, ".doc", "pdf", PDF_MIME),
 ]
 
 

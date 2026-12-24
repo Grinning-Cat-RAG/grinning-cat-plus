@@ -1,8 +1,10 @@
 import importlib.util
 import shutil
+from pathlib import Path
 from typing import Dict, Iterable, Set
 import nltk
 import ctranslate2
+from langchain_core.document_loaders import Blob
 from cat import hook, BillTheLizard, EmbedderSettings
 from cat.services.service_factory import ServiceFactory
 
@@ -13,6 +15,7 @@ from .parsers import (
     OdsParser,
     UnstructuredParser,
     YoutubeParser,
+    convert_source_to_pdf,
 )
 from .parsers.html_preserving_parser import RawHTMLParser
 from .chunkers.custom import HTMLSemanticChunker
@@ -105,6 +108,12 @@ async def _embedder_is_multimodal() -> bool | None:
     if not embedder_config:
         return None
     return bool(embedder_config.is_multimodal())
+
+
+@hook(priority=1)
+def rabbithole_converts_source_to_pdf(blob: Blob, workdir: Path, cat=None) -> Path | None:
+    """Convert approved non-PDF sources (Office/ODF, RTF, HTML, TXT, CSV, images) to a temporary PDF."""
+    return convert_source_to_pdf(blob, workdir)
 
 
 @hook(priority=0)

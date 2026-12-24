@@ -283,6 +283,18 @@ def test_uploaded_eml_keeps_the_body_and_drops_attachments(rabbithole):
     assert "ATTACHMENT_TEXT" in control
 
 
+def test_conversion_hook_is_registered_and_delegates(rabbithole, fake_soffice, tmp_path):
+    from langchain_core.document_loaders import Blob
+
+    hook_fn = rabbithole.rabbithole_converts_source_to_pdf
+    workdir = tmp_path / "work"
+    pdf = hook_fn(Blob(data=b"CONTENUTO", mimetype="text/plain", path="nota.txt"), workdir)
+    assert pdf is not None
+    assert pdf.read_bytes() == b"CONVERTED:CONTENUTO"
+    assert pdf.resolve().is_relative_to(workdir.resolve())
+    assert hook_fn(Blob(data=b"audio", mimetype="audio/mpeg", path="a.mp3"), workdir) is None
+
+
 def test_import_downloads_exactly_the_nltk_data_the_plugin_uses(rabbithole):
     """NLTK >= 3.9 sentence tokenization (TokenNLTKChunker) needs `punkt_tab`; nothing in the
     plugin (nor in unstructured 0.22) uses the old `punkt` pickle or the POS tagger."""
