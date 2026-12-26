@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from typing import List, Dict, Any, Tuple, Optional
+import os
 import re
 import numpy as np
 import torch
@@ -9,6 +10,28 @@ from sklearn.metrics.pairwise import cosine_similarity
 from cat import Embeddings
 
 from .constants import DISPLAY_FORMULA, INLINE_FORMULA, LATEX_ENV
+
+# Clustering builds an N x N cosine-similarity matrix (and the math-aware
+# chunker keeps a full copy), so memory grows O(N^2): a huge document with
+# tens of thousands of source chunks needs tens of GB and OOMs the host.
+# Bound each clustering window to this many elements; windows are processed
+# sequentially and concatenated in order, so small inputs (<= limit) keep the
+# exact single-window path as before.
+_DEFAULT_MAX_CLUSTER_ELEMENTS = 1024
+
+
+def _env_max_cluster_elements() -> int:
+    raw = os.environ.get("CAT_SEMANTIC_CHUNKER_MAX_CLUSTER_ELEMENTS", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_CLUSTER_ELEMENTS
+    try:
+        value = int(raw)
+    except ValueError:
+        return _DEFAULT_MAX_CLUSTER_ELEMENTS
+    return value if value > 0 else _DEFAULT_MAX_CLUSTER_ELEMENTS
+
+
+MAX_CLUSTER_ELEMENTS = _env_max_cluster_elements()
 
 
 class BaseSemanticChunker(ABC):
@@ -32,17 +55,23 @@ class BaseSemanticChunker(ABC):
         self._embedder = embedder
 
     def _token_budget(self) -> int:
-        """Chunk token budget: the embedder's max_input_tokens when declared,
-        else the configured max_tokens.
+        """Chunk token budget: the configured max_tokens, capped by the embedder's
+        max_input_tokens when declared.
 
-        This makes the chunker aware of the configured embedder's input ceiling
-        so merged chunks never exceed it; the core rabbit-hole also re-checks the
-        final list against embedder.max_input_tokens as an extra guard.
+        ``max_tokens`` is the target chunk size; ``max_input_tokens`` is the
+        embedder's hard input ceiling. The budget is the smaller of the two (with
+        a small headroom on the embedder side for batching/tokenizer
+        overestimation), so merged chunks respect the configured size and never
+        exceed the embedder; the core rabbit-hole also re-checks the final list
+        against embedder.max_input_tokens as an extra guard.
         """
         embedder_budget = getattr(self._embedder, "max_input_tokens", None)
         if embedder_budget and embedder_budget > 0:
             # leave small headroom for batching/tokenizer overestimation
-            return max(1, int(embedder_budget * 0.9))
+            ceiling = max(1, int(embedder_budget * 0.9))
+            if self.max_tokens and self.max_tokens > 0:
+                return min(self.max_tokens, ceiling)
+            return ceiling
         return self.max_tokens
 
     def _count_tokens(self, text: str) -> int:
@@ -161,7 +190,20 @@ class BaseSemanticChunker(ABC):
         # exceeds the embedder's input window.
         chunks = self._fit_to_embed_budget(chunks)
 
-        return self._chunk(chunks)
+        # Clustering builds an N x N cosine-similarity matrix (plus a full copy
+        # in the math-aware chunker), so memory grows O(N^2) and a huge document
+        # (tens of thousands of source chunks) would need tens of GB. Cluster in
+        # sequential windows of at most MAX_CLUSTER_ELEMENTS elements and
+        # concatenate the results in order; inputs within the limit take the
+        # exact same single-window path as before.
+        window = MAX_CLUSTER_ELEMENTS
+        if window <= 0 or len(chunks) <= window:
+            return self._chunk(chunks)
+
+        result: List[Dict[str, Any]] = []
+        for start in range(0, len(chunks), window):
+            result.extend(self._chunk(chunks[start:start + window]))
+        return result
 
     @abstractmethod
     def _chunk(self, chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
