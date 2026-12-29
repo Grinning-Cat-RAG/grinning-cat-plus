@@ -117,3 +117,115 @@ def test_page_range_helper_falls_back_to_own_page_number(custom):
         {"source_chunks": [{"metadata": {"page_number": 2}}, {"metadata": {"page_number": 7}}]}
     ) == {"page_start": 2, "page_end": 7}
     assert custom._page_range({"source_chunks": [{"metadata": {}}, {"metadata": {"page_number": None}}]}) == {}
+
+
+def test_page_range_accepts_zero_based_page(custom):
+    assert custom._page_range({"page": 0}) == {"page_start": 1, "page_end": 1}
+    assert custom._page_range({"page": 2}) == {"page_start": 3, "page_end": 3}
+    assert custom._page_range(
+        {"source_chunks": [{"metadata": {"page": 0}}, {"metadata": {"page": 4}}]}
+    ) == {"page_start": 1, "page_end": 5}
+
+
+def test_page_range_prefers_page_number_over_page(custom):
+    assert custom._page_range({"page": 2, "page_number": 3}) == {"page_start": 3, "page_end": 3}
+    assert custom._page_range(
+        {"source_chunks": [{"metadata": {"page": 2, "page_number": 3}}]}
+    ) == {"page_start": 3, "page_end": 3}
+
+
+def test_page_range_mixed_page_and_page_number(custom):
+    assert custom._page_range(
+        {
+            "source_chunks": [
+                {"metadata": {"page_number": 2}},
+                {"metadata": {"page": 4}},
+            ]
+        }
+    ) == {"page_start": 2, "page_end": 5}
+    # source_chunks win over the top-level fallback
+    assert custom._page_range(
+        {"page": 9, "source_chunks": [{"metadata": {"page": 3}}]}
+    ) == {"page_start": 4, "page_end": 4}
+
+
+def test_page_range_ignores_bool_and_invalid(custom):
+    assert custom._page_range({"page_number": True}) == {}
+    assert custom._page_range({"page": False}) == {}
+    assert custom._page_range({"page_number": 0}) == {}
+    assert custom._page_range({"page": -1}) == {}
+    assert custom._page_range({"page_number": "3"}) == {}
+    assert custom._page_range({"page": 1.5}) == {}
+    assert custom._page_range(
+        {
+            "source_chunks": [
+                {"metadata": {"page_number": True}},
+                {"metadata": {"page": False}},
+                {"metadata": {"page_number": 0}},
+                {"metadata": {"page": -1}},
+                {"metadata": {"page_number": "3"}},
+                {"metadata": {"page": 2}},
+            ]
+        }
+    ) == {"page_start": 3, "page_end": 3}
+
+
+class FakeHTMLSplitter:
+    """HTML splitter double: returns one Document per input text, with its own metadata."""
+
+    def __init__(self, metadata=None):
+        self.metadata = metadata or {}
+
+    def split_text(self, text):
+        return [Document(page_content=text, metadata=dict(self.metadata))]
+
+
+def _html(custom, splitter):
+    chunker = custom.HTMLSemanticChunker.__new__(custom.HTMLSemanticChunker)
+    custom.BaseChunker.__init__(chunker)
+    chunker._splitter = splitter
+    return chunker
+
+
+def test_html_semantic_chunker_preserves_page_number(custom):
+    chunker = _html(custom, FakeHTMLSplitter({"Header 1": "Uno"}))
+    doc = Document(
+        page_content="<h1>Uno</h1><p>alpha</p>",
+        metadata={"page_number": 4, "source": "a.pdf"},
+    )
+
+    [chunk] = asyncio.run(chunker.split_documents([doc]))
+
+    assert chunk.metadata["page_number"] == 4
+    assert chunk.metadata["page_start"] == 4
+    assert chunk.metadata["page_end"] == 4
+    assert chunk.metadata["Header 1"] == "Uno"
+
+
+def test_html_semantic_chunker_propagates_zero_based_page_and_slide(custom):
+    chunker = _html(custom, FakeHTMLSplitter({"Header 1": "Uno"}))
+    doc = Document(
+        page_content="<h1>Uno</h1><p>alpha</p>",
+        metadata={"page": 2, "slide": 3, "source": "d.pptx"},
+    )
+
+    [chunk] = asyncio.run(chunker.split_documents([doc]))
+
+    assert chunk.metadata["page"] == 2
+    assert chunk.metadata["page_start"] == 3
+    assert chunk.metadata["page_end"] == 3
+    assert chunk.metadata["slide"] == 3
+
+
+def test_html_semantic_chunker_source_page_wins_over_splitter_metadata(custom):
+    chunker = _html(custom, FakeHTMLSplitter({"page_number": 99, "Header 1": "Uno"}))
+    doc = Document(
+        page_content="<h1>Uno</h1><p>alpha</p>",
+        metadata={"page_number": 4, "source": "a.pdf"},
+    )
+
+    [chunk] = asyncio.run(chunker.split_documents([doc]))
+
+    assert chunk.metadata["page_number"] == 4
+    assert chunk.metadata["page_start"] == 4
+    assert chunk.metadata["page_end"] == 4

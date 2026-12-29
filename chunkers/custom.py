@@ -35,21 +35,41 @@ def _with_slide(metadata: Dict[str, Any], slide: Any) -> Dict[str, Any]:
     return metadata if slide is None else {**metadata, "slide": slide}
 
 
+def _page_number(metadata: Dict[str, Any]) -> int | None:
+    """1-based page number from ``page_number`` (1-based) or ``page`` (0-based).
+
+    ``page_number`` wins when both are present; bools and out-of-range values are ignored.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    page_number = metadata.get("page_number")
+    if isinstance(page_number, int) and not isinstance(page_number, bool) and page_number >= 1:
+        return page_number
+    page = metadata.get("page")
+    if isinstance(page, int) and not isinstance(page, bool) and page >= 0:
+        return page + 1
+    return None
+
+
 def _page_range(metadata: Dict[str, Any], source_chunks: Iterable[Dict[str, Any]] | None = None) -> Dict[str, int]:
     """``page_start``/``page_end`` from the page numbers of the chunk's source elements.
 
-    The chunker merges up to 25 pages, so the citation page range is the min/max ``page_number``
-    of the elements that ended up in the chunk (their ``source_chunks``). Chunks with no page
+    The chunker merges up to 25 pages, so the citation page range is the min/max page number
+    of the elements that ended up in the chunk (their ``source_chunks``). Page numbers are read
+    from 1-based ``page_number`` or 0-based ``page`` (normalized to 1-based). Chunks with no page
     information get nothing: sources such as plain text or HTML have no page to cite.
     """
     elements = source_chunks if source_chunks is not None else metadata.get("source_chunks") or []
     pages = [
-        (element.get("metadata") or {}).get("page_number")
+        _page_number(element.get("metadata") or {})
         for element in elements
+        if isinstance(element, dict)
     ]
-    numbers = sorted(page for page in pages if isinstance(page, int))
-    if not numbers and isinstance(metadata.get("page_number"), int):
-        numbers = [metadata["page_number"]]
+    numbers = sorted(page for page in pages if page is not None)
+    if not numbers:
+        own_page = _page_number(metadata)
+        if own_page is not None:
+            numbers = [own_page]
     return {"page_start": numbers[0], "page_end": numbers[-1]} if numbers else {}
 
 
@@ -107,13 +127,28 @@ class HTMLSemanticChunker(BaseChunker):
 
     async def split_documents(self, documents: Iterable[Document]) -> List[Document]:
         docs = list(documents)
-        # split_text works on the text only: give `slide` back (presentations), applied last so a
-        # header named "slide" cannot overwrite it. Other metadata stays the splitter's own.
+
+        def _chunk_metadata(doc: Document, chunk: Document) -> Dict[str, Any]:
+            # split_text works on the text only: give `slide` and page metadata back
+            # (presentations and paged sources), applied last so a header named "slide"
+            # cannot overwrite it. Other metadata stays the splitter's own.
+            source_page_metadata = {
+                key: doc.metadata[key]
+                for key in ("page_number", "page", "slide")
+                if key in doc.metadata
+            }
+            metadata = dict(chunk.metadata)
+            if "page_number" in source_page_metadata or "page" in source_page_metadata:
+                metadata.pop("page_number", None)
+                metadata.pop("page", None)
+            metadata.update(source_page_metadata)
+            return _with_slide({**metadata, **_page_range(metadata)}, doc.metadata.get("slide"))
+
         return await asyncio.to_thread(
             lambda: [
                 Document(
                     page_content=chunk.page_content,
-                    metadata=_with_slide({**chunk.metadata, **_page_range(chunk.metadata)}, doc.metadata.get("slide")),
+                    metadata=_chunk_metadata(doc, chunk),
                 )
                 for doc in docs
                 for chunk in self.splitter.split_text(doc.page_content)

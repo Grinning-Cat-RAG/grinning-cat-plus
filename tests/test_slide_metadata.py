@@ -112,9 +112,9 @@ def test_html_semantic_chunker_header_cannot_overwrite_slide(custom):
 
 
 def test_html_semantic_chunker_adds_nothing_to_other_documents(custom):
-    """Only `slide` is given back: other formats keep the splitter's metadata alone, as before."""
+    """Non-paged documents keep the splitter's metadata alone, as before."""
     chunker = custom.HTMLSemanticChunker(headers_to_split_on=[("h1", "Header 1")], elements_to_preserve=[])
-    doc = Document(page_content="<h1>Uno</h1><p>alpha</p>", metadata={"page_number": 4, "filename": "a.pdf"})
+    doc = Document(page_content="<h1>Uno</h1><p>alpha</p>", metadata={"filename": "a.pdf"})
     chunks = asyncio.run(chunker.split_documents([doc]))
     assert chunks and all(set(c.metadata) <= {"Header 1"} for c in chunks)
 
