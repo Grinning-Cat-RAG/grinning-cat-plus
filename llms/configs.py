@@ -298,9 +298,16 @@ class LLMOpenRouterBaseConfig(LLMSettings):
 
     On save, the plugin's ``before_llm_settings_update`` hook validates that
     ``model`` is in the catalog and enriches the stored settings with the model's
-    capabilities (``is_multimodal``, ``max_token_context``, ``max_completion_tokens``)
-    and per-1M-token costs (``prompt_cost_per_1m``, ``completion_cost_per_1m``,
-    ``input_cache_read_cost_per_1m``, ``request_cost``) used for accounting.
+    capabilities (``is_multimodal``, ``max_token_context``, ``max_completion_tokens``,
+    ``supported_parameters``) and per-1M-token costs (``prompt_cost_per_1m``,
+    ``completion_cost_per_1m``, ``input_cache_read_cost_per_1m``, ``request_cost``)
+    used for accounting.
+
+    The optional request controls (``max_output_tokens``, sampling penalties,
+    ``stop``, ``seed``) are user settings and are never overwritten by the save
+    hook. ``max_output_tokens`` defaults to ``None`` so existing agents/plugins
+    keep their current behavior; set it explicitly (recommended 16384 per chat
+    agent) to cap the request output.
     """
 
     api_key: str = Field(
@@ -312,6 +319,61 @@ class LLMOpenRouterBaseConfig(LLMSettings):
     temperature: float = 0.01
     streaming: bool = True
     timeout: int = 120
+
+    # Optional request controls. None keeps the provider/catalog default; these
+    # are user settings and are never overwritten by the save hook.
+    max_output_tokens: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Explicit max output tokens for the request. Overrides the catalog "
+            "max_completion_tokens ONLY when set; default None keeps existing "
+            "behavior for shared-LLM plugins (recommended 16384 per chat agent)."
+        ),
+    )
+    frequency_penalty: Optional[float] = Field(
+        default=None,
+        ge=-2.0,
+        le=2.0,
+        description="OpenAI-style frequency penalty (supported by the selected model).",
+    )
+    presence_penalty: Optional[float] = Field(
+        default=None,
+        ge=-2.0,
+        le=2.0,
+        description="OpenAI-style presence penalty (supported by the selected model).",
+    )
+    top_p: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Nucleus sampling probability mass (supported by the selected model).",
+    )
+    repetition_penalty: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=2.0,
+        description="Repetition penalty for models that support it (sent via extra_body).",
+    )
+    top_k: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Top-k sampling cutoff for models that support it (sent via extra_body).",
+    )
+    min_p: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description="Min-p sampling cutoff for models that support it (sent via extra_body).",
+    )
+    stop: Optional[List[str]] = Field(
+        default=None,
+        description="Optional stop sequences for the request.",
+    )
+    seed: Optional[int] = Field(
+        default=None,
+        description="Optional deterministic sampling seed.",
+    )
 
     # Model capabilities / costs, auto-populated from the OpenRouter catalog on save.
     # They are stored in the settings so the runtime (multimodal dispatch, context
@@ -327,6 +389,10 @@ class LLMOpenRouterBaseConfig(LLMSettings):
     max_completion_tokens: Optional[int] = Field(
         default=None,
         description="Provider-advertised max output tokens (auto-populated from the OpenRouter catalog).",
+    )
+    supported_parameters: List[str] = Field(
+        default_factory=list,
+        description="Request parameters supported by the selected model (auto-populated from the OpenRouter catalog).",
     )
     input_modalities: List[str] = Field(
         default_factory=list,

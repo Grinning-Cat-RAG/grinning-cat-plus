@@ -24,9 +24,12 @@ OPENROUTER_CONFIG_NAME = "LLMOpenRouterConfig"
 
 # OpenRouter catalog fields copied into the stored settings (capabilities + costs
 # for accounting). Values are either kept as-is or normalized to per-1M USD.
+# User request controls (max_output_tokens, sampling penalties, stop, seed) are
+# deliberately absent: the hook must never overwrite them.
 _CATALOG_TO_SETTINGS: Dict[str, str] = {
     "context_length": "max_token_context",
     "max_completion_tokens": "max_completion_tokens",
+    "supported_parameters": "supported_parameters",
     "prompt_cost_per_1m": "prompt_cost_per_1m",
     "completion_cost_per_1m": "completion_cost_per_1m",
     "input_cache_read_cost_per_1m": "input_cache_read_cost_per_1m",
@@ -44,8 +47,12 @@ def before_llm_settings_update(payload: Dict[str, Any], language_model_name: str
 
     * ``is_multimodal`` / ``input_modalities`` — for the multimodal pipeline;
     * ``max_token_context`` / ``max_completion_tokens`` — for context-window split;
+    * ``supported_parameters`` — request parameters the model supports;
     * the per-1M-token costs (``prompt_cost_per_1m``, ``completion_cost_per_1m``,
       ``input_cache_read_cost_per_1m``, ``request_cost``) — for accounting.
+
+    User request controls (``max_output_tokens``, sampling penalties, ``stop``,
+    ``seed``) are never touched by this hook.
 
     Best-effort: if the catalog is unreachable or the model is not in it, the payload
     is saved unchanged (with a warning) — never blocks the user.

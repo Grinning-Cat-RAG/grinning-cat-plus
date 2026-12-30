@@ -59,6 +59,8 @@ def _parse_catalog(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     * ``context_length`` — the model context window (input tokens)
     * ``max_completion_tokens`` — the provider's max output tokens
       (``top_provider.max_completion_tokens``), when advertised
+    * ``supported_parameters`` — the request parameters the model supports
+      (e.g. ``["temperature", "top_p", "repetition_penalty"]``)
     * ``input_modalities`` — ``architecture.input_modalities`` (e.g.
       ``["text"]``, ``["text", "image", "video"]``)
     * ``pricing`` — flattened per-1M-token costs: ``prompt_cost_per_1m``,
@@ -92,6 +94,7 @@ def _parse_catalog(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "id": model_id,
                 "context_length": model.get("context_length"),
                 "max_completion_tokens": top_provider.get("max_completion_tokens"),
+                "supported_parameters": list(model.get("supported_parameters") or []),
                 "input_modalities": list(arch.get("input_modalities") or []),
                 **{field: _per_1m(api_key) for field, api_key in _PRICING_FIELDS.items()},
                 "request_cost": _per_1m("request"),
