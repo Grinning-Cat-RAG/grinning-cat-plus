@@ -61,10 +61,89 @@ Enabled via `factory_allowed_llms` in `factories.py`:
   save never blocks, even if the catalog is unreachable):
   - `is_multimodal` / `input_modalities` — for the multimodal pipeline;
   - `max_token_context` / `max_completion_tokens` — for context-window splitting;
+  - `supported_parameters` — the request parameters the selected model supports
+    (e.g. `["temperature", "top_p", "repetition_penalty"]`);
   - `prompt_cost_per_1m`, `completion_cost_per_1m`, `input_cache_read_cost_per_1m`,
     `request_cost` — per-1M USD prices used for accounting.
 - The core hook `before_llm_settings_update` (no-op in `base_plugin`, called by
   `ServiceUpdater` before storing LLM settings) is the extension point.
+
+#### Catalog capability vs request cap
+
+- `max_completion_tokens` is the provider-advertised **catalog capability**
+  (auto-populated on save and used for context-window splitting). It is not a
+  user request setting.
+- `max_output_tokens` is an explicit **request cap** (optional, default `None`).
+  When set, `OpenRouterLLM` sends `max_completion_tokens=<value>` for the actual
+  request, overriding the catalog value. When `None`, the catalog
+  `max_completion_tokens` is kept unchanged. The default `None` preserves the
+  existing behavior for existing agents and plugins; the recommended value is
+  `16384` per chat agent.
+
+#### Request controls
+
+All request controls are optional, default to `None`, and are never overwritten
+by the save hook:
+
+| Field | Range / type | Routing |
+| --- | --- | --- |
+| `max_output_tokens` | int >= 1 | Explicit request cap (see above). |
+| `frequency_penalty` | float -2..2 | Native ChatOpenAI field, forwarded only when set. |
+| `presence_penalty` | float -2..2 | Native ChatOpenAI field, forwarded only when set. |
+| `top_p` | float 0..1 | Native ChatOpenAI field, forwarded only when set. |
+| `stop` | list[str] | Native ChatOpenAI field, forwarded only when set. |
+| `seed` | int | Native ChatOpenAI field, forwarded only when set. |
+| `repetition_penalty` | float 0..2 | Non-native: sent via `extra_body` only when supported. |
+| `top_k` | int >= 1 | Non-native: sent via `extra_body` only when supported. |
+| `min_p` | float 0..1 | Non-native: sent via `extra_body` only when supported. |
+| `supported_parameters` | list[str], default `[]` | Catalog capability auto-populated on save; gates non-native `extra_body` params. |
+
+`extra_body` rule: non-native parameters (`repetition_penalty`, `top_k`,
+`min_p`) are merged into `model_kwargs["extra_body"]` (preserving any existing
+`model_kwargs`) **only when the selected model lists the parameter in
+`supported_parameters`**. If a non-native parameter is set but unsupported, a
+warning is logged and the parameter is omitted — it is never sent. The
+`max_output_tokens` and `supported_parameters` fields themselves are never sent
+to the provider.
+
+> **langchain-openai 1.6.0 note:** `ChatOpenAI` 1.6 promotes
+> `model_kwargs["extra_body"]` to its native `extra_body` field (which may emit
+> a deprecation warning). The current implementation still passes the effective
+> `extra_body` correctly; this is covered by the adapter tests.
+
+#### Recommended starting preset (per chat agent)
+
+- `max_output_tokens`: `16384`
+- `frequency_penalty`: `0.3`
+- `presence_penalty`: `0.2`
+- `top_p`: `0.9`
+- `temperature`: `0.2`
+
+#### Shared-LLM plugin impact
+
+Setting a cap or sampling penalties on an agent affects **all** plugin calls on
+that agent, not only the chat answer. Before applying the preset, verify the
+flows of plugins that share the agent's LLM, including:
+
+- `cat-graphrag` — structured extraction and reasoning;
+- `rubric-plugin`;
+- `GC---Exercise-Generator`;
+- `cat-with-your-data`;
+- `cat_alog`;
+- `ccat_hyde`;
+- `cat-react`.
+
+Keep `max_output_tokens=None` where a plugin needs the catalog default, or
+verify that its outputs still fit the chosen cap.
+
+#### After deploy: re-save OpenRouter settings once
+
+Existing stored OpenRouter settings lack `supported_parameters` (and
+`max_output_tokens` loads as `None` for old configs). After deploying, each
+agent's OpenRouter settings must be re-saved or patched once so the save hook
+populates `supported_parameters` from the catalog. Until then, non-native
+parameters are omitted (with a warning) and old configs keep
+`max_output_tokens=None` unless intentionally set.
 
 ### Embedders
 
