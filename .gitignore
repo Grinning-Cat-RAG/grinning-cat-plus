@@ -212,3 +212,6 @@ __marimo__/
 .opencode
 .omo
 AGENTS.md
+
+# local agent tooling state
+.sisyphus/
